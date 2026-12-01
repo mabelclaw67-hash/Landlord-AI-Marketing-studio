@@ -1,5 +1,13 @@
 # Production Baseline
 
+## Update 2026-11-30 — Apps Script v184 (supersedes the v182 block below)
+
+- Apps Script version: `184` on the same production deployment (`AKfycbw01LTH…`); previous `182`, **rollback target `182`** (`clasp deploy --deploymentId <same id> --versionNumber 182`). Version 183 was created by mistake (push failed on stray subdirectories in the staging dir, so it contains v182 code) — not deployed.
+- Git: `main` = `9c6e406` (PR #12, collage cover bounded previews). Netlify frontend unchanged (no frontend change).
+- After release: `clasp pull --versionNumber 184` compared with `main` — 19/19 identical.
+- Acceptance on LST-2026-030 (real 5 photos, production): see `docs/COLLAGE_PREVIEW_BOUNDED_FIX_2026-11-30.md` section 6.
+
+
 ## Update 2026-11-10 — Apps Script v182 (supersedes the "Current production" block below)
 
 - Apps Script version: `182` on the same production deployment (`AKfycbw01LTH…`); previous `181`, rollback target `181`.

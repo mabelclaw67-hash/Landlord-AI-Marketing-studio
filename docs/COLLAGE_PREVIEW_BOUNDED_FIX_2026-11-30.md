@@ -1,6 +1,6 @@
 # Collage Cover — bounded preview fix (2026-11-30)
 
-Status: **implemented and tested locally; NOT deployed.** Production deployment needs Mabel's final approval.
+Status: **DEPLOYED 2026-11-30 (Mabel approved) — Apps Script v184, main 9c6e406. Production acceptance PASSED (section 6).**
 Class: Small Fix — Not Rebuild (one Apps Script function + helpers; frontend, layout, cover selection and cover saving unchanged).
 
 ## 1. Symptom
@@ -56,3 +56,15 @@ Not yet verified (needs deployment): real Google behavior of `=s<edge>-rj` and `
 2. `clasp push --force`, create a new version, update the existing production deployment; `clasp pull --versionNumber N` and compare with git (19/19). Rollback target: v182.
 3. Post-deploy acceptance on LST-2026-030 with the real 5 photos: response must show `previewSource: "thumbnailLink"`, every `previewBytes` ≤ 614400, total JSON < 3.5 MiB; generate collage, check layout/cover/floor plan, save cover once (Mabel's decision), record execution time here.
 4. If `thumbnailLink` returns an unexpected format or HTTP error, the code falls back automatically to the verified `getThumbnail()` path (no worse than v182 for normal photos); capture the `attempts` log line (Apps Script executions) and report.
+
+## 6. Production acceptance (2026-11-30, LST-2026-030, real 5 photos, live admin page)
+Deploy: PR #12 squash-merged -> `main` 9c6e406; `clasp push` + version 184; production deployment moved @182 -> @184; `clasp pull --versionNumber 184` == main (19/19).
+
+| Check | Result |
+|---|---|
+| Endpoint call | HTTP 200, 7.1 s, total JSON 1.88 MB (< 3.5 MiB) |
+| Per photo | all 5 `previewSource: thumbnailLink`, JPEG, edge 1600: 1-2.jpg 546 KiB (was a 3.59 MB PNG response), 2-5.jpg 379, 2-5jpg.jpg 404, 3.jpg 385, floor plan 118 KiB (all <= 600 KiB) |
+| Collage | generated, cover in large left panel, floor plan legible |
+| Save as cover (once) | 2 calls HTTP 200 (6.0 s upload + 4.4 s record); Drive: `03_Cover_Images/collage_cover__1796095751243.jpg`, 328,527 bytes, image/jpeg |
+| Original integrity | 1-2.jpg still 2,951,378 bytes, modified before the test; only 1 new file (the cover) created/modified under the listing folder after the test; no original touched |
+| Rollback needed | No |
