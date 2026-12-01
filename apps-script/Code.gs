@@ -3844,17 +3844,165 @@ function getListingFolderFiles_(folderId, listingId, auth) {
   return listDriveMediaFiles_(folder, { includeVideos: false });
 }
 
+// Limits for Collage Cover previews (2026-11-30). The Netlify gateway buffers
+// synchronous responses at 6 MB, so every photo is bounded individually and the
+// whole JSON response is bounded again before it is returned.
+function collagePreviewLimits_() {
+  return {
+    perPhotoBase64Bytes: 600 * 1024,        // one Base64 preview
+    totalResponseBytes: 3.5 * 1024 * 1024,  // whole JSON response
+    perPhotoOverheadBytes: 1024,            // data-URL prefix, file name, JSON framing
+    edgeLadder: [1600, 1280, 1024, 800, 640, 480], // longest edge in px, tried in order
+    ladderBudgetMs: 25000,                  // stop requesting new sizes after this; the gateway limit is 55 s
+    maxFailedFetchesPerPhoto: 2,            // HTTP errors / redirects before giving up on the resizable URL
+  };
+}
+
+// Detects the real image format from the first bytes (Apps Script bytes are signed).
+function detectImageContentType_(bytes) {
+  if (!bytes || bytes.length < 8) return "";
+  var b0 = bytes[0] & 0xFF, b1 = bytes[1] & 0xFF, b2 = bytes[2] & 0xFF, b3 = bytes[3] & 0xFF;
+  if (b0 === 0xFF && b1 === 0xD8 && b2 === 0xFF) return "image/jpeg";
+  if (b0 === 0x89 && b1 === 0x50 && b2 === 0x4E && b3 === 0x47) return "image/png";
+  return "";
+}
+
+function base64LengthForBytes_(byteCount) {
+  return Math.ceil(byteCount / 3) * 4;
+}
+
+// The OAuth token is sent only to https://www.googleapis.com (fixed Drive API URL) and to
+// https://*.googleusercontent.com image URLs. Redirects are never followed automatically.
+function isTrustedGoogleImageUrl_(url) {
+  return /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.googleusercontent\.com\/[^\s]*$/i.test(String(url || ""));
+}
+
+// GET with the script's OAuth token. Every hop is checked against the trusted-host rule
+// before the token is attached; at most two redirect hops. Returns the final response or null.
+function fetchTrustedGoogleImage_(url) {
+  var current = String(url || "");
+  for (var hop = 0; hop < 3; hop++) {
+    if (!isTrustedGoogleImageUrl_(current)) return null;
+    var response = UrlFetchApp.fetch(current, {
+      headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
+      followRedirects: false,
+      muteHttpExceptions: true,
+    });
+    var code = response.getResponseCode();
+    if (code >= 300 && code < 400) {
+      var headers = response.getHeaders ? response.getHeaders() : {};
+      current = String(headers.Location || headers.location || "");
+      continue;
+    }
+    return response;
+  }
+  return null;
+}
+
+// Read-only: asks the Drive API for the file's thumbnailLink (a resizable image URL).
+// Fixed https://www.googleapis.com URL; the file id comes from the listing folder, never from the request.
+function getDriveThumbnailLink_(fileId) {
+  try {
+    var response = UrlFetchApp.fetch(
+      "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) +
+        "?supportsAllDrives=true&fields=thumbnailLink",
+      {
+        headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
+        followRedirects: false,
+        muteHttpExceptions: true,
+      }
+    );
+    if (response.getResponseCode() !== 200) return "";
+    var body = JSON.parse(response.getContentText() || "{}");
+    var link = String(body.thumbnailLink || "");
+    return isTrustedGoogleImageUrl_(link) ? link : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+// Returns { bytes, contentType, edge, source } for one photo, or { error }.
+// The output format and size are never assumed: the real bytes are inspected,
+// and the request steps down the size ladder until the Base64 size fits maxBase64.
+// "-rj" asks Google to re-encode as JPEG; if the answer is not a JPEG/PNG or is
+// still too large, a smaller rung is tried (a very oversize answer skips one rung).
+// New sizes stop being requested after `deadline` (ms epoch) or after repeated
+// fetch failures, so the whole action stays far below the 55 s gateway limit.
+// Original Drive files are never read, changed or re-shared.
+function buildCollagePreview_(file, limits, maxBase64, deadline, timing) {
+  var attempts = [];
+  timing = timing || { maxFetchMs: 0 };
+  var link = "";
+  // A request is started only if the slowest request seen so far would still finish before the deadline.
+  if (Date.now() + timing.maxFetchMs > deadline) {
+    attempts.push("deadline");
+  } else {
+    var t0 = Date.now();
+    link = getDriveThumbnailLink_(file.getId());
+    timing.maxFetchMs = Math.max(timing.maxFetchMs, Date.now() - t0);
+  }
+  if (link) {
+    var base = link.replace(/=[swh]\d+(-[A-Za-z0-9]+)*$/, "");
+    var failures = 0;
+    for (var i = 0; i < limits.edgeLadder.length; i++) {
+      if (Date.now() + timing.maxFetchMs > deadline) { attempts.push("deadline"); break; }
+      if (failures >= limits.maxFailedFetchesPerPhoto) break;
+      var edge = limits.edgeLadder[i];
+      try {
+        var t1 = Date.now();
+        var response = fetchTrustedGoogleImage_(base + "=s" + edge + "-rj");
+        timing.maxFetchMs = Math.max(timing.maxFetchMs, Date.now() - t1);
+        if (!response || response.getResponseCode() !== 200) {
+          attempts.push(edge + ":" + (response ? "http" + response.getResponseCode() : "blocked"));
+          failures++;
+          continue;
+        }
+        var bytes = response.getContent();
+        var type = detectImageContentType_(bytes);
+        var b64len = base64LengthForBytes_(bytes.length);
+        attempts.push(edge + ":" + (type || "unknown") + ":" + b64len);
+        if (type && b64len <= maxBase64) {
+          return { bytes: bytes, contentType: type, edge: edge, source: "thumbnailLink" };
+        }
+        if (!type) failures++;
+        if (type && b64len > maxBase64 * 2.4) i++; // far too large: skip one rung
+      } catch (e) {
+        attempts.push(edge + ":fetch-error");
+        failures++;
+      }
+    }
+  }
+  // Fallback: Drive's default thumbnail, accepted only if it is a real image within budget.
+  try {
+    var blob = file.getThumbnail();
+    if (blob) {
+      var fbBytes = blob.getBytes();
+      var fbType = detectImageContentType_(fbBytes);
+      var fbLen = base64LengthForBytes_(fbBytes.length);
+      attempts.push("getThumbnail:" + (fbType || "unknown") + ":" + fbLen);
+      if (fbType && fbLen <= maxBase64) {
+        return { bytes: fbBytes, contentType: fbType, edge: 0, source: "getThumbnail" };
+      }
+    }
+  } catch (e2) {
+    attempts.push("getThumbnail:error");
+  }
+  return { error: "A preview within " + Math.round(maxBase64 / 1024) + " KiB could not be produced for this photo.", attempts: attempts };
+}
+
 // Read only the selected listing photos needed for a Collage Cover.
 // The normal listing-folder endpoint remains metadata-only; this endpoint is
 // called only after the user clicks Generate Collage Cover and is capped at 5
-// image files. Original Drive files are never modified.
+// image files. Each preview is a validated, size-bounded JPEG/PNG (see
+// buildCollagePreview_); the total response is bounded before it is returned.
+// Original Drive files are never modified.
 function getCollagePhotoData_(listingId, fileIds, auth) {
   if (!listingId) throw new Error("getCollagePhotoData: listingId required");
   if (!Array.isArray(fileIds)) throw new Error("getCollagePhotoData: fileIds must be an array");
   if (fileIds.length > 5) throw new Error("getCollagePhotoData: maximum 5 photos allowed");
-  // Netlify buffers synchronous function responses at 6 MB. Keep this action's
-  // Base64 image payload below 4 MiB so JSON and gateway framing have headroom.
-  var MAX_COLLAGE_PREVIEW_BASE64_BYTES = 4 * 1024 * 1024;
+  var limits = collagePreviewLimits_();
+  var startedAt = Date.now();
+  var timing = { maxFetchMs: 0 };
 
   var listing = getListingById_(listingId, auth);
   var folderId = extractDriveFolderId_(listing.driveFolderLink || "");
@@ -3877,47 +4025,53 @@ function getCollagePhotoData_(listingId, fileIds, auth) {
     filesById[file.getId()] = file;
   }
 
-  var totalBase64Bytes = 0;
-  return requestedIds.map(function(fileId) {
-    var file = filesById[fileId];
-    if (!file) {
-      return { fileId: fileId, fileName: "", error: "Photo is not in this listing folder." };
+  var usedBytes = 0;
+  var results = [];
+  for (var n = 0; n < requestedIds.length; n++) {
+    var fileId = requestedIds[n];
+    var driveFile = filesById[fileId];
+    if (!driveFile) {
+      results.push({ fileId: fileId, fileName: "", error: "Photo is not in this listing folder." });
+      continue;
     }
-
-    var mime = file.getMimeType();
+    var mime = driveFile.getMimeType();
     if (mime !== "image/jpeg" && mime !== "image/png") {
-      return { fileId: fileId, fileName: file.getName(), error: "Selected file is not a JPEG or PNG image." };
+      results.push({ fileId: fileId, fileName: driveFile.getName(), error: "Selected file is not a JPEG or PNG image." });
+      continue;
     }
 
-    var blob;
-    var contentType;
-    var base64;
-    try {
-      // The collage only needs screen-sized inputs. Returning original files
-      // can exceed the Gateway's response limit even when only five are chosen.
-      blob = file.getThumbnail();
-      if (!blob) {
-        return { fileId: fileId, fileName: file.getName(), error: "A Drive preview is not available for this photo." };
-      }
-      contentType = blob.getContentType() || mime;
-      if (contentType !== "image/jpeg" && contentType !== "image/png") {
-        return { fileId: fileId, fileName: file.getName(), error: "Drive returned an unsupported photo preview." };
-      }
-      base64 = Utilities.base64Encode(blob.getBytes());
-    } catch (ex) {
-      return { fileId: fileId, fileName: file.getName(), error: "Photo could not be read from Drive." };
+    // Per-photo cap, tightened if the remaining response budget is smaller.
+    var remainingPhotos = requestedIds.length - n;
+    var remainingBudget = limits.totalResponseBytes - usedBytes;
+    var maxBase64 = Math.min(
+      limits.perPhotoBase64Bytes,
+      Math.floor(remainingBudget / remainingPhotos) - limits.perPhotoOverheadBytes
+    );
+    // Time slice: the remaining budget is shared equally by the remaining photos.
+    var now = Date.now();
+    var photoDeadline = now + Math.max(0, startedAt + limits.ladderBudgetMs - now) / remainingPhotos;
+    var preview = buildCollagePreview_(driveFile, limits, maxBase64, photoDeadline, timing);
+    if (preview.error) {
+      console.log("getCollagePhotoData preview failed: " + fileId + " " + JSON.stringify(preview.attempts || []));
+      results.push({ fileId: fileId, fileName: driveFile.getName(), error: preview.error });
+      continue;
     }
 
-    totalBase64Bytes += base64.length;
-    if (totalBase64Bytes > MAX_COLLAGE_PREVIEW_BASE64_BYTES) {
-      throw new Error("Collage photo previews exceed the safe response size. Select fewer photos and try again.");
-    }
-    return {
+    var base64 = Utilities.base64Encode(preview.bytes);
+    usedBytes += base64.length + limits.perPhotoOverheadBytes;
+    results.push({
       fileId: fileId,
-      fileName: file.getName(),
-      dataUrl: "data:" + contentType + ";base64," + base64,
-    };
-  });
+      fileName: driveFile.getName(),
+      dataUrl: "data:" + preview.contentType + ";base64," + base64,
+      previewBytes: base64.length,
+      previewEdge: preview.edge,
+      previewSource: preview.source,
+    });
+  }
+  if (usedBytes > limits.totalResponseBytes) {
+    throw new Error("Collage photo previews exceed the safe response size. Select fewer photos and try again.");
+  }
+  return results;
 }
 
 function getListingSubfolderFiles_(folderId, subfolderName, listingId, auth) {

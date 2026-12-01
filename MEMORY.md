@@ -36,7 +36,8 @@ Key reference docs:
 - Historical failure: 18 photos → **~85 MB response, ~101 seconds**.
 - Correct behaviour: **metadata + thumbnail URL only**, producing a KB-scale response.
 - Collage generation is the only exception:
-  - reads **at most 5** selected originals, on demand (`getCollagePhotoData`, capped backend-side)
+  - reads **at most 5** selected photos, on demand (`getCollagePhotoData`, capped backend-side)
+  - **never returns originals**: each photo is a validated JPEG/PNG preview ≤ 600 KiB Base64 (size ladder 1600→480 px, real format checked), whole response ≤ 3.5 MiB; one photo that cannot be reduced fails alone (2026-11-30 fix, see `docs/COLLAGE_PREVIEW_BOUNDED_FIX_2026-11-30.md`; pending deployment)
   - converts them to Data URLs **temporarily**
   - **never** writes those Data URLs back into the normal photos state
 
