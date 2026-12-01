@@ -13,6 +13,8 @@ const names = [
   "collagePreviewLimits_",
   "detectImageContentType_",
   "base64LengthForBytes_",
+  "isTrustedGoogleImageUrl_",
+  "fetchTrustedGoogleImage_",
   "getDriveThumbnailLink_",
   "buildCollagePreview_",
   "getCollagePhotoData_",
@@ -41,11 +43,14 @@ function image(kind, size) {
   return buf;
 }
 
-// plan.perPhoto[i] = { link: bool, edges: { 1600: {status, kind, size}, ... }, thumb: {kind,size}|null }
-function run({ photos, fileMime = "image/jpeg" }) {
+// plan = { link: bool|string(host override), edges: { 1600: {status, kind, size, html, location}, ... }, thumb: {kind,size}|null }
+// opts = { fetchMs: simulated time per UrlFetchApp call }
+function run({ photos, fileMime = "image/jpeg", fetchMs = 0 }) {
   const fileIds = photos.map((_, index) => `photo-${index + 1}`);
   let originalReads = 0;
-  const fetchLog = [];
+  let clock = 1_000_000;
+  const fetchLog = [];   // { url, options }
+  const logLines = [];
   const files = photos.map((plan, index) => ({
     getId: () => fileIds[index],
     getName: () => `${fileIds[index]}.jpg`,
@@ -55,29 +60,38 @@ function run({ photos, fileMime = "image/jpeg" }) {
     getBytes: () => { originalReads++; throw new Error("Original photo read is prohibited in this test."); },
   }));
   const sandbox = {
-    console: { log() {} },
+    console: { log: (...a) => logLines.push(a.join(" ")) },
+    Date: { now: () => clock },
     DriveApp: { getFolderById: () => ({ getFiles: () => iterator(files) }) },
     Utilities: { base64Encode: (bytes) => Buffer.from(Int8Array.from(bytes)).toString("base64") },
     ScriptApp: { getOAuthToken: () => "test-token" },
     UrlFetchApp: {
-      fetch: (url) => {
-        fetchLog.push(url);
-        const idMatch = url.match(/files\/(photo-\d+)\?/);
+      fetch: (url, options) => {
+        clock += fetchMs;
+        fetchLog.push({ url, options });
+        const idMatch = url.match(/googleapis\.com\/drive\/v3\/files\/(photo-\d+)\?/);
         if (idMatch) {
           const plan = photos[fileIds.indexOf(idMatch[1])];
           if (!plan.link) return { getResponseCode: () => 404, getContentText: () => "{}" };
+          const host = typeof plan.link === "string" ? plan.link : "lh3.googleusercontent.com";
           return {
             getResponseCode: () => 200,
-            getContentText: () => JSON.stringify({ thumbnailLink: `https://lh3.googleusercontent.com/drive-storage/${idMatch[1]}=s220` }),
+            getContentText: () => JSON.stringify({ thumbnailLink: `https://${host}/drive-storage/${idMatch[1]}=s220` }),
           };
         }
-        const m = url.match(/drive-storage\/(photo-\d+)=s(\d+)-rj$/);
+        const redirect = url.match(/^https:\/\/redirect\.googleusercontent\.com\/(photo-\d+)=s(\d+)-rj$/);
+        if (redirect) {
+          return { getResponseCode: () => 302, getHeaders: () => ({ Location: `https://lh3.googleusercontent.com/drive-storage/${redirect[1]}=s${redirect[2]}-rj` }) };
+        }
+        const m = url.match(/^https:\/\/[^/]+\/drive-storage\/(photo-\d+)=s(\d+)-rj$/);
         assert.ok(m, `unexpected URL shape: ${url}`);
         const plan = photos[fileIds.indexOf(m[1])];
         const edge = plan.edges[m[2]];
-        if (!edge) return { getResponseCode: () => 404, getContent: () => [] };
+        if (!edge) return { getResponseCode: () => 404, getContent: () => [], getHeaders: () => ({}) };
+        if (edge.location) return { getResponseCode: () => 302, getHeaders: () => ({ Location: edge.location }) };
         return {
           getResponseCode: () => edge.status || 200,
+          getHeaders: () => ({}),
           getContent: () => signed(edge.html ? Buffer.from("<html>error</html>") : image(edge.kind, edge.size)),
         };
       },
@@ -85,8 +99,9 @@ function run({ photos, fileMime = "image/jpeg" }) {
     getListingById_: () => ({ driveFolderLink: "https://drive.google.com/drive/folders/test-folder" }),
     extractDriveFolderId_: () => "test-folder",
   };
+  const t0 = clock;
   vm.runInNewContext(`${functionSource}\nthis.result = getCollagePhotoData_("LST-TEST", ${JSON.stringify(fileIds)}, {});`, sandbox);
-  return { result: sandbox.result, originalReads, fetchLog };
+  return { result: sandbox.result, originalReads, fetchLog, logLines, elapsedMs: clock - t0 };
 }
 
 function b64Of(photo) { return photo.dataUrl.split(",")[1].length; }
@@ -128,14 +143,15 @@ const okEdges = { 1600: { kind: "jpeg", size: 280 * KIB }, 1280: { kind: "jpeg",
   assert.ok(totalJson(result) <= 3.5 * 1024 * KIB, "5 x 600 KiB stays inside the 3.5 MiB response budget");
 }
 
-// 4. Format is verified, not assumed: HTML error page or wrong bytes with HTTP 200 are skipped.
+// 4. Format is verified, not assumed: HTML with HTTP 200 is skipped; two failures stop the resizable path.
 {
-  const plan = {
-    link: true,
-    edges: { 1600: { html: true }, 1280: { status: 500 }, 1024: { kind: "jpeg", size: 100 * KIB } },
-  };
+  const plan = { link: true, edges: { 1600: { html: true }, 1280: { kind: "jpeg", size: 100 * KIB } } };
   const { result } = run({ photos: [plan, plan] });
-  assert.ok(result.every((p) => p.previewEdge === 1024 && p.dataUrl.startsWith("data:image/jpeg")), "invalid or failed rungs are skipped");
+  assert.ok(result.every((p) => p.previewEdge === 1280 && p.dataUrl.startsWith("data:image/jpeg")), "an invalid answer is skipped, the next rung is used");
+  const failing = { link: true, edges: { 1600: { html: true }, 1280: { status: 500 }, 1024: { kind: "jpeg", size: 100 * KIB } }, thumb: { kind: "jpeg", size: 50 * KIB } };
+  const fb = run({ photos: [failing] });
+  assert.equal(fb.result[0].previewSource, "getThumbnail", "after 2 failures the verified fallback is used");
+  assert.ok(!fb.fetchLog.some((f) => f.url.includes("=s1024")), "no more fetches after repeated failures");
 }
 
 // 5. thumbnailLink unavailable -> Drive getThumbnail fallback (JPEG/PNG verified, within budget).
@@ -167,5 +183,48 @@ const okEdges = { 1600: { kind: "jpeg", size: 280 * KIB }, 1280: { kind: "jpeg",
   assert.match(result[0].error, /not a JPEG or PNG/);
 }
 assert.throws(() => run({ photos: Array(6).fill({ link: true, edges: okEdges }) }), /maximum 5 photos/);
+
+// 9. Token safety: only trusted Google hosts ever receive a token-bearing request.
+{
+  for (const host of ["evil.example.com", "lh3.googleusercontent.com.evil.com", "googleusercontent.com@evil.com", "lh3.googleusercontent.com:8443"]) {
+    const { result, fetchLog } = run({ photos: [{ link: host, edges: okEdges, thumb: { kind: "jpeg", size: 40 * KIB } }] });
+    assert.ok(!fetchLog.some((f) => /evil|:8443/.test(f.url) && f.options && f.options.headers), `no token request to untrusted host ${host}`);
+    assert.equal(result[0].previewSource, "getThumbnail", `untrusted thumbnailLink host ${host} falls back safely`);
+  }
+  assert.ok(!/^https:\/\/(?!lh3|www\.googleapis)/.test(run({ photos: [{ link: true, edges: okEdges }] }).fetchLog.map((f) => f.url).join("\n")));
+}
+
+// 10. Redirects are never followed automatically; each hop is re-checked before the token is attached.
+{
+  const toEvil = { link: true, edges: { 1600: { location: "https://evil.example.com/steal" }, 1280: { location: "https://evil.example.com/steal" } }, thumb: { kind: "jpeg", size: 40 * KIB } };
+  const evil = run({ photos: [toEvil] });
+  assert.ok(!evil.fetchLog.some((f) => f.url.includes("evil.example.com")), "redirect to an untrusted host is not requested");
+  assert.equal(evil.result[0].previewSource, "getThumbnail");
+  assert.ok(evil.fetchLog.every((f) => f.options && f.options.followRedirects === false), "automatic redirects are disabled on every call");
+  const good = run({ photos: [{ link: true, edges: { 1600: { location: "https://redirect.googleusercontent.com/photo-1=s1600-rj" } } }] });
+  assert.ok(good.fetchLog.some((f) => f.url.startsWith("https://redirect.googleusercontent.com/")), "a redirect hop to a trusted Google host is allowed (token re-checked)");
+}
+
+// 11. The token and request URLs are never logged.
+{
+  const tooBig = { link: true, edges: { 1600: { kind: "png", size: 2_700_000 } }, thumb: { kind: "png", size: 2_000_000 } };
+  const { logLines } = run({ photos: [tooBig] });
+  assert.ok(logLines.length > 0, "a failed photo is logged for diagnosis");
+  assert.ok(logLines.every((line) => !/test-token|Bearer|https?:\/\//i.test(line)), "log lines contain no token and no URL");
+}
+
+// 12. Worst-case time: slow fetches and every rung too large. No request starts if it could not finish in budget.
+{
+  const everyRungTooBig = { link: true, edges: Object.fromEntries([1600, 1280, 1024, 800, 640, 480].map((e) => [e, { kind: "jpeg", size: 700 * KIB }])), thumb: { kind: "png", size: 2_000_000 } };
+  for (const fetchMs of [500, 1500, 4000, 8000]) {
+    if (process.env.PRINT_TIMES) { const r0 = run({ photos: Array(5).fill(everyRungTooBig), fetchMs }); console.log("fetch", fetchMs, "ms -> network", r0.elapsedMs, "ms,", r0.fetchLog.length, "fetches"); }
+    const r = run({ photos: Array(5).fill(everyRungTooBig), fetchMs });
+    assert.equal(r.result.length, 5, "all photos are answered (per-photo errors), nothing throws");
+    assert.ok(r.elapsedMs <= 25_000 + fetchMs, `fetch ${fetchMs} ms: network time ${r.elapsedMs} ms stays within 25 s budget + one fetch`);
+  }
+  // Ladder skip: a far-too-large 1600 px answer skips 1280 and goes straight to 1024.
+  const skip = run({ photos: [{ link: true, edges: { 1600: { kind: "png", size: 2_700_000 }, 1024: { kind: "jpeg", size: 100 * KIB } } }] });
+  assert.ok(!skip.fetchLog.some((f) => f.url.includes("=s1280")) && skip.result[0].previewEdge === 1024);
+}
 
 console.log("PASS: collage previews are validated, bounded (600 KiB each, 3.5 MiB total), auto-degrading and never read original blobs");

@@ -3853,6 +3853,8 @@ function collagePreviewLimits_() {
     totalResponseBytes: 3.5 * 1024 * 1024,  // whole JSON response
     perPhotoOverheadBytes: 1024,            // data-URL prefix, file name, JSON framing
     edgeLadder: [1600, 1280, 1024, 800, 640, 480], // longest edge in px, tried in order
+    ladderBudgetMs: 25000,                  // stop requesting new sizes after this; the gateway limit is 55 s
+    maxFailedFetchesPerPhoto: 2,            // HTTP errors / redirects before giving up on the resizable URL
   };
 }
 
@@ -3869,17 +3871,51 @@ function base64LengthForBytes_(byteCount) {
   return Math.ceil(byteCount / 3) * 4;
 }
 
+// The OAuth token is sent only to https://www.googleapis.com (fixed Drive API URL) and to
+// https://*.googleusercontent.com image URLs. Redirects are never followed automatically.
+function isTrustedGoogleImageUrl_(url) {
+  return /^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.googleusercontent\.com\/[^\s]*$/i.test(String(url || ""));
+}
+
+// GET with the script's OAuth token. Every hop is checked against the trusted-host rule
+// before the token is attached; at most two redirect hops. Returns the final response or null.
+function fetchTrustedGoogleImage_(url) {
+  var current = String(url || "");
+  for (var hop = 0; hop < 3; hop++) {
+    if (!isTrustedGoogleImageUrl_(current)) return null;
+    var response = UrlFetchApp.fetch(current, {
+      headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
+      followRedirects: false,
+      muteHttpExceptions: true,
+    });
+    var code = response.getResponseCode();
+    if (code >= 300 && code < 400) {
+      var headers = response.getHeaders ? response.getHeaders() : {};
+      current = String(headers.Location || headers.location || "");
+      continue;
+    }
+    return response;
+  }
+  return null;
+}
+
 // Read-only: asks the Drive API for the file's thumbnailLink (a resizable image URL).
+// Fixed https://www.googleapis.com URL; the file id comes from the listing folder, never from the request.
 function getDriveThumbnailLink_(fileId) {
   try {
     var response = UrlFetchApp.fetch(
       "https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) +
         "?supportsAllDrives=true&fields=thumbnailLink",
-      { headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }, muteHttpExceptions: true }
+      {
+        headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
+        followRedirects: false,
+        muteHttpExceptions: true,
+      }
     );
     if (response.getResponseCode() !== 200) return "";
     var body = JSON.parse(response.getContentText() || "{}");
-    return String(body.thumbnailLink || "");
+    var link = String(body.thumbnailLink || "");
+    return isTrustedGoogleImageUrl_(link) ? link : "";
   } catch (e) {
     return "";
   }
@@ -3889,21 +3925,38 @@ function getDriveThumbnailLink_(fileId) {
 // The output format and size are never assumed: the real bytes are inspected,
 // and the request steps down the size ladder until the Base64 size fits maxBase64.
 // "-rj" asks Google to re-encode as JPEG; if the answer is not a JPEG/PNG or is
-// still too large, the next (smaller) rung is tried. Original Drive files are
-// never read, changed or re-shared.
-function buildCollagePreview_(file, limits, maxBase64) {
+// still too large, a smaller rung is tried (a very oversize answer skips one rung).
+// New sizes stop being requested after `deadline` (ms epoch) or after repeated
+// fetch failures, so the whole action stays far below the 55 s gateway limit.
+// Original Drive files are never read, changed or re-shared.
+function buildCollagePreview_(file, limits, maxBase64, deadline, timing) {
   var attempts = [];
-  var link = getDriveThumbnailLink_(file.getId());
+  timing = timing || { maxFetchMs: 0 };
+  var link = "";
+  // A request is started only if the slowest request seen so far would still finish before the deadline.
+  if (Date.now() + timing.maxFetchMs > deadline) {
+    attempts.push("deadline");
+  } else {
+    var t0 = Date.now();
+    link = getDriveThumbnailLink_(file.getId());
+    timing.maxFetchMs = Math.max(timing.maxFetchMs, Date.now() - t0);
+  }
   if (link) {
     var base = link.replace(/=[swh]\d+(-[A-Za-z0-9]+)*$/, "");
+    var failures = 0;
     for (var i = 0; i < limits.edgeLadder.length; i++) {
+      if (Date.now() + timing.maxFetchMs > deadline) { attempts.push("deadline"); break; }
+      if (failures >= limits.maxFailedFetchesPerPhoto) break;
       var edge = limits.edgeLadder[i];
       try {
-        var response = UrlFetchApp.fetch(base + "=s" + edge + "-rj", {
-          headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() },
-          muteHttpExceptions: true,
-        });
-        if (response.getResponseCode() !== 200) { attempts.push(edge + ":http" + response.getResponseCode()); continue; }
+        var t1 = Date.now();
+        var response = fetchTrustedGoogleImage_(base + "=s" + edge + "-rj");
+        timing.maxFetchMs = Math.max(timing.maxFetchMs, Date.now() - t1);
+        if (!response || response.getResponseCode() !== 200) {
+          attempts.push(edge + ":" + (response ? "http" + response.getResponseCode() : "blocked"));
+          failures++;
+          continue;
+        }
         var bytes = response.getContent();
         var type = detectImageContentType_(bytes);
         var b64len = base64LengthForBytes_(bytes.length);
@@ -3911,8 +3964,11 @@ function buildCollagePreview_(file, limits, maxBase64) {
         if (type && b64len <= maxBase64) {
           return { bytes: bytes, contentType: type, edge: edge, source: "thumbnailLink" };
         }
+        if (!type) failures++;
+        if (type && b64len > maxBase64 * 2.4) i++; // far too large: skip one rung
       } catch (e) {
         attempts.push(edge + ":fetch-error");
+        failures++;
       }
     }
   }
@@ -3945,6 +4001,8 @@ function getCollagePhotoData_(listingId, fileIds, auth) {
   if (!Array.isArray(fileIds)) throw new Error("getCollagePhotoData: fileIds must be an array");
   if (fileIds.length > 5) throw new Error("getCollagePhotoData: maximum 5 photos allowed");
   var limits = collagePreviewLimits_();
+  var startedAt = Date.now();
+  var timing = { maxFetchMs: 0 };
 
   var listing = getListingById_(listingId, auth);
   var folderId = extractDriveFolderId_(listing.driveFolderLink || "");
@@ -3989,7 +4047,10 @@ function getCollagePhotoData_(listingId, fileIds, auth) {
       limits.perPhotoBase64Bytes,
       Math.floor(remainingBudget / remainingPhotos) - limits.perPhotoOverheadBytes
     );
-    var preview = buildCollagePreview_(driveFile, limits, maxBase64);
+    // Time slice: the remaining budget is shared equally by the remaining photos.
+    var now = Date.now();
+    var photoDeadline = now + Math.max(0, startedAt + limits.ladderBudgetMs - now) / remainingPhotos;
+    var preview = buildCollagePreview_(driveFile, limits, maxBase64, photoDeadline, timing);
     if (preview.error) {
       console.log("getCollagePhotoData preview failed: " + fileId + " " + JSON.stringify(preview.attempts || []));
       results.push({ fileId: fileId, fileName: driveFile.getName(), error: preview.error });
