@@ -19,3 +19,6 @@ Wide-scope staging (`git add <directory>`) in a working tree that holds many unr
 5. Untracked files in a project folder are presumed not mine until identified.
 
 Content-level assessment (redacted) is in Drive: Handoffs/Claude_Code/2026-11-30_ClaudeCode_Overbroad_Staging_Incident_Security_Assessment.md
+
+## Decision and closure (2026-11-30)
+Mabel reviewed the redacted assessment (risk LOW, no credentials/PII/case data) and **approved NOT rewriting git history** — residual risk accepted. Commit `7db2da0` stays in history. ChatGPT Second Eyes independently verified the three Drive reports. Project CLOSED; no further code changes or deployments. The staging rules above remain in force.
